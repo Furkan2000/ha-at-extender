@@ -81,6 +81,14 @@ switch.aldi_talk_automatisch_nachbuchen. Broker credentials come from Supervisor
   **Unverified:** what the ENABLED button looks like — check the first frueh-nachbuchen dump / log line
   "+1-GB-Knopf ..." when volume drops under 2 GB and adjust plus_state() if it is misdetected.
 
+- 1.4.0: maintenance detection. `wartung_text()` checks HTTP 503 (status from `goto()`, stored as
+  `page._at_status`) and keywords (`WARTUNG_RE`: Wartung/Wartungsarbeiten/vorübergehend nicht/derzeit nicht
+  verfügbar/maintenance …) on dashboard, login page and when reading the volume fails → raises `Wartung`,
+  status `wartung` (no 3x retry). `STATE["wartung_seit"]` set once; Telegram only on start (🛠 with the portal's
+  text) and end (✅), or on a manual check; interval 15–20 min while in maintenance; one debug dump "wartung".
+  **Unverified:** the real ALDI maintenance page text (2026-11-03 maintenance, no dump seen yet) — check
+  /share/at_extender/*-wartung.* and adjust WARTUNG_RE if it is not detected or matches normal pages.
+
 ## Open points / next steps
 - First real top-up **confirmed 2026-10-20**: 0.00 GB → click → 1.00 GB, status `nachgebucht`,
   no confirmation dialog appeared. Before that it sat at 1.01 GB for a long time without booking

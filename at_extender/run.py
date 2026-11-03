@@ -180,8 +180,10 @@ def menu_text():
         lauf = "▶️ läuft"
         naechste = naechste_pruefung()
     vol = f"{gb:.2f} GB (Stand {local_hm(STATE.get('last_check'))})" if gb is not None else "noch unbekannt"
+    wartung = (f"🛠 Portal in Wartung seit {local_hm(STATE['wartung_seit'])}\n"
+               if STATE.get("wartung_seit") else "")
     return (f"ALDI TALK …{SUFFIX}\n"
-            f"Überwachung: {lauf}\n"
+            f"Überwachung: {lauf}\n{wartung}"
             f"Datenvolumen: {vol}\n"
             f"Nächste Prüfung: {naechste}")
 
@@ -245,13 +247,25 @@ class TelegramBot(threading.Thread):
             telegram(menu_text())
 
 
-def notify_result(status, meldung):
+def notify_result(status, meldung, manuell=False):
     """Telegram-Meldung nach jeder Prüfung (bzw. nur bei Fehler/Nachbuchung)."""
     jede = OPT.get("telegram_jede_pruefung", True)
     if STATE.get("paused"):
         weiter = "Überwachung ist gestoppt."
     else:
         weiter = f"Nächste Prüfung {naechste_pruefung()}."
+    seit = STATE.pop("wartung_ende", None)
+    if seit:
+        save_state()
+        telegram(f"…{SUFFIX}: ✅ ALDI-Portal wieder erreichbar (Wartung seit {local_hm(seit)}).")
+    if status == "wartung":
+        if STATE.pop("wartung_neu", False):
+            save_state()
+            telegram(f"…{SUFFIX}: 🛠 ALDI-Portal in Wartung:\n„{meldung}“\n"
+                     f"Ich prüfe weiter und melde mich, sobald es wieder geht. {weiter}")
+        elif manuell:
+            telegram(f"…{SUFFIX}: 🛠 Portal immer noch in Wartung (seit {local_hm(STATE.get('wartung_seit'))}).\n{weiter}")
+        return  # während der Wartung nicht bei jeder Prüfung melden
     if status == "fehler":
         telegram(f"…{SUFFIX}: ❌ Fehler: {meldung}\n{weiter}")
     elif status.startswith("nachgebucht"):
@@ -489,10 +503,45 @@ def handle_cookie_banner(page):
 
 
 def goto(page, url, sleep_after=0):
-    page.goto(url, wait_until="domcontentloaded")
+    resp = page.goto(url, wait_until="domcontentloaded")
+    page._at_status = resp.status if resp else None  # für die Wartungserkennung
     if sleep_after:
         time.sleep(sleep_after)
     handle_cookie_banner(page)
+
+
+WARTUNG_RE = re.compile(
+    r"wartung|wartungsarbeiten|vor[üu]bergehend nicht|derzeit nicht (verf[üu]gbar|erreichbar)|"
+    r"zurzeit nicht (verf[üu]gbar|erreichbar)|maintenance|bald wieder f[üu]r dich da", re.I)
+
+
+class Wartung(Exception):
+    """Das Portal meldet Wartungsarbeiten."""
+
+
+def wartung_text(page):
+    """Gibt den Wartungshinweis des Portals zurück (oder None).
+    Prüft HTTP 503 und typische Formulierungen im sichtbaren Seitentext."""
+    try:
+        text = page.inner_text("body", timeout=5000) or ""
+    except Exception:
+        text = ""
+    status = getattr(page, "_at_status", None)
+    if not WARTUNG_RE.search(text) and status != 503:
+        return None
+    # Den Satz mit dem Treffer als Meldung nehmen (gekürzt)
+    for line in (l.strip() for l in text.splitlines()):
+        if line and WARTUNG_RE.search(line):
+            return line[:300]
+    return f"Portal antwortet mit HTTP {status} (Wartung)."
+
+
+def pruefe_wartung(page):
+    hinweis = wartung_text(page)
+    if hinweis:
+        if not STATE.get("wartung_seit"):
+            save_debug(page, "wartung")  # einmal pro Wartung festhalten
+        raise Wartung(hinweis)
 
 
 def login_erfolgreich(page):
@@ -555,6 +604,7 @@ def save_debug(page, tag):
 def do_login(page, context):
     log.info("Login wird durchgeführt...")
     goto(page, LOGIN_URL, sleep_after=2)
+    pruefe_wartung(page)
     try:
         page.wait_for_selector("#input-5", timeout=15000)
     except Exception:
@@ -674,10 +724,17 @@ def check_once():
             page = context.new_page()
 
             goto(page, DASHBOARD_URL, sleep_after=3)
+            pruefe_wartung(page)
             if "login" in page.url or not login_erfolgreich(page):
                 if os.path.exists(COOKIE_FILE):
                     os.remove(COOKIE_FILE)
-                do_login(page, context)
+                try:
+                    do_login(page, context)
+                except Wartung:
+                    raise
+                except Exception:
+                    pruefe_wartung(page)  # Login-Seite zeigt evtl. den Wartungshinweis
+                    raise
             else:
                 log.info("Session noch gültig.")
                 context.storage_state(path=COOKIE_FILE)
@@ -685,6 +742,7 @@ def check_once():
             try:
                 gb, meter = get_datenvolumen(page)
             except Exception:
+                pruefe_wartung(page)
                 save_debug(page, "volumen")
                 raise
             STATE["last_gb"] = gb
@@ -774,6 +832,8 @@ def check_once():
 # Intervall
 # --------------------------------------------------------------------------- #
 def next_interval():
+    if STATE.get("wartung_seit"):
+        return random.randint(900, 1200)  # während Wartung alle 15-20 min
     mode = OPT.get("intervall_modus", "smart")
     if mode == "fest":
         return int(OPT.get("intervall_fest", 300))
@@ -815,6 +875,7 @@ def main():
             log.info("Überwachung gestoppt - warte auf Start oder manuelle Prüfung.")
             WAKE.wait()
             continue
+        manuell = MANUAL.is_set()
         MANUAL.clear()
 
         status, meldung = "fehler", ""
@@ -822,15 +883,30 @@ def main():
             try:
                 status, meldung = check_once()
                 break
+            except Wartung as e:
+                status, meldung = "wartung", str(e)
+                log.warning(f"ALDI-Portal in Wartung: {e}")
+                break
             except Exception as e:
                 meldung = str(e)
                 log.error(f"Versuch {attempt}/3 fehlgeschlagen: {e}")
                 time.sleep(5)
 
+        # Wartungsbeginn/-ende merken, damit Telegram nur beim Wechsel meldet
+        wartung_vorher = STATE.get("wartung_seit")
+        if status == "wartung":
+            if not wartung_vorher:
+                STATE["wartung_seit"] = now_iso()
+                STATE["wartung_neu"] = True
+        elif wartung_vorher and status != "fehler":
+            STATE.pop("wartung_seit", None)
+            STATE["wartung_ende"] = wartung_vorher
+        save_state()
+
         if STATE.get("paused"):
             STATE["next_check"] = None
             HA.publish_state(status=status, meldung=meldung)
-            notify_result(status, meldung)
+            notify_result(status, meldung, manuell)
             log.info(f"Status: {status}. Überwachung gestoppt.")
             WAKE.wait()  # Ergebnis stehen lassen, bis Start/Prüfen/Stopp kommt
             continue
@@ -838,7 +914,7 @@ def main():
         interval = next_interval()
         next_ts = datetime.fromtimestamp(time.time() + interval, timezone.utc).isoformat(timespec="seconds")
         HA.publish_state(status=status, meldung=meldung, next_check=next_ts)
-        notify_result(status, meldung)
+        notify_result(status, meldung, manuell)
         log.info(f"Status: {status}. Nächste Prüfung in {interval} s.")
 
         if WAKE.wait(timeout=interval):

@@ -30,7 +30,7 @@ Home Assistant.
 | Entität | Bedeutung |
 |---|---|
 | `sensor.aldi_talk_datenvolumen` | Restvolumen in GB |
-| `sensor.aldi_talk_status` | `ok`, `niedrig`, `nachgebucht`, `nachgebucht_unbestaetigt`, `fehler`, `gestoppt` (Attribut `meldung` mit Details) |
+| `sensor.aldi_talk_status` | `ok`, `niedrig`, `nachgebucht`, `nachgebucht_unbestaetigt`, `fehler`, `gestoppt`, `wartung` (Attribut `meldung` mit Details) |
 | `sensor.aldi_talk_letzte_pruefung` | Zeitpunkt der letzten erfolgreichen Prüfung |
 | `sensor.aldi_talk_letzte_nachbuchung` | Zeitpunkt der letzten Nachbuchung |
 | `sensor.aldi_talk_naechste_pruefung` | Wann das Add-on das nächste Mal prüft |
@@ -74,6 +74,7 @@ triggers:
       - nachgebucht_unbestaetigt
       - fehler
       - niedrig
+      - wartung
 actions:
   - action: notify.mobile_app_DEIN_HANDY
     data:
