@@ -521,14 +521,25 @@ class Wartung(Exception):
 
 def wartung_text(page):
     """Gibt den Wartungshinweis des Portals zurück (oder None).
-    Prüft HTTP 503 und typische Formulierungen im sichtbaren Seitentext."""
+    Entscheidet nur anhand von HTTP 503, der Wartungsseite (maintenance.o9.de) oder
+    Titel/Überschriften - ein Hinweis im normalen Seitentext (z. B. „Wartung am
+    Donnerstag“) darf das Nachbuchen nicht blockieren."""
+    status = getattr(page, "_at_status", None)
+    try:
+        html = page.content()
+    except Exception:
+        html = ""
+    try:
+        kopf = " ".join([page.title()] + page.locator("h1, h2, h3").all_inner_texts())
+    except Exception:
+        kopf = ""
+    seite = "maintenance." in (page.url or "") or "maintenance.o9.de" in html
+    if not (status == 503 or seite or WARTUNG_RE.search(kopf)):
+        return None
     try:
         text = page.inner_text("body", timeout=5000) or ""
     except Exception:
         text = ""
-    status = getattr(page, "_at_status", None)
-    if not WARTUNG_RE.search(text) and status != 503:
-        return None
     # Den Satz mit dem Treffer als Meldung nehmen (gekürzt)
     for line in (l.strip() for l in text.splitlines()):
         if line and WARTUNG_RE.search(line):

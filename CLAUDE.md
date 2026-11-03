@@ -86,8 +86,10 @@ switch.aldi_talk_automatisch_nachbuchen. Broker credentials come from Supervisor
   verfügbar/maintenance …) on dashboard, login page and when reading the volume fails → raises `Wartung`,
   status `wartung` (no 3x retry). `STATE["wartung_seit"]` set once; Telegram only on start (🛠 with the portal's
   text) and end (✅), or on a manual check; interval 15–20 min while in maintenance; one debug dump "wartung".
-  **Unverified:** the real ALDI maintenance page text (2026-11-03 maintenance, no dump seen yet) — check
-  /share/at_extender/*-wartung.* and adjust WARTUNG_RE if it is not detected or matches normal pages.
+  Real page seen 2026-11-03 (after login submit, dumped as *-nach-login.*): title "Wartungsarbeiten",
+  assets from maintenance.o9.de, h1 "Wir führen gerade Wartungsarbeiten durch.", HTTP 200.
+- 1.4.1: `wartung_text()` only decides on HTTP 503, maintenance.o9.de in URL/HTML, or WARTUNG_RE in
+  title/h1-h3 — not the whole body, so a maintenance notice on the normal dashboard can't block top-ups.
 
 ## Open points / next steps
 - First real top-up **confirmed 2026-10-20**: 0.00 GB → click → 1.00 GB, status `nachgebucht`,
