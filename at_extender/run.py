@@ -878,6 +878,7 @@ def check_once():
                 raise
             STATE["last_gb"] = gb
             STATE["last_check"] = now_iso()
+            STATE["messung"] = [time.time(), gb]  # für die Verbrauchsrate (vor einem Klick)
             log.info(f"Aktuelles Datenvolumen: {gb:.2f} GB")
 
             if gb >= VERSUCH_GB:
@@ -942,6 +943,7 @@ def check_once():
                 goto(page, DASHBOARD_URL, sleep_after=4)
                 gb_neu, _ = get_datenvolumen(page)
                 STATE["last_gb"] = gb_neu
+                STATE["messung_nach"] = [time.time(), gb_neu]
                 if gb_neu > gb + 0.5:
                     STATE.pop("frueh_klick_ts", None)
                     return "nachgebucht", f"1 GB nachgebucht: {gb:.2f} → {gb_neu:.2f} GB."
@@ -963,7 +965,8 @@ def check_once():
 # Prüfung in eigenem Prozess (mit Timeout)
 # --------------------------------------------------------------------------- #
 # Diese Zustands-Felder ändert check_once(); nur sie werden aus dem Prüf-Prozess übernommen.
-WORKER_KEYS = ("last_gb", "last_check", "last_topup", "frueh_klick_ts", "knopf_dump")
+WORKER_KEYS = ("last_gb", "last_check", "last_topup", "frueh_klick_ts", "knopf_dump",
+               "messung", "messung_nach")
 
 
 def _check_worker(state_snapshot, q):
@@ -1046,6 +1049,49 @@ def run_check():
 
 
 # --------------------------------------------------------------------------- #
+# Verbrauchsrate
+# --------------------------------------------------------------------------- #
+RATE_MIN = 1 / 3600     # unter ~1 GB/h zählt als „kaum Verbrauch“ -> normales Smart-Intervall
+INTERVALL_MIN = 45      # nie öfter als alle 45 s prüfen
+RESERVE_GB = 0.25       # spätestens bei diesem Rest soll eine Prüfung stattfinden
+
+
+def update_rate():
+    """Berechnet aus der vorigen und der aktuellen Messung den Verbrauch in GB/s.
+    Bei hohem Verbrauch zählt der neue Wert sofort; sinkt der Verbrauch, fällt die Rate
+    nur langsam ab (lieber einmal zu oft prüfen als bei 0 GB landen)."""
+    m = STATE.pop("messung", None)
+    nach = STATE.pop("messung_nach", None)
+    basis = STATE.get("rate_basis")
+    if m:
+        alt = STATE.get("rate") or 0.0
+        if basis:
+            dt = m[0] - basis[0]
+            verbraucht = basis[1] - m[1]
+            if dt >= 20:
+                if verbraucht > 0.02:
+                    neu = verbraucht / dt
+                    STATE["rate"] = max(neu, 0.6 * alt)
+                    log.info(f"Verbrauch: {verbraucht:.2f} GB in {dt / 60:.1f} min "
+                             f"(≈ {neu * 3600:.1f} GB/h).")
+                else:
+                    STATE["rate"] = 0.5 * alt if alt * 0.5 > RATE_MIN / 10 else 0.0
+        STATE["rate_basis"] = nach or m
+    elif nach:
+        STATE["rate_basis"] = nach
+
+
+def interval_nach_rate(standard):
+    """Kürzt das Intervall so, dass bei aktuellem Verbrauch noch vor RESERVE_GB geprüft wird."""
+    gb = STATE.get("last_gb")
+    rate = STATE.get("rate") or 0.0
+    if gb is None or rate < RATE_MIN:
+        return standard
+    bis_leer = max(gb - RESERVE_GB, 0) / rate
+    return min(standard, max(INTERVALL_MIN, int(bis_leer * 0.5)))
+
+
+# --------------------------------------------------------------------------- #
 # Intervall
 # --------------------------------------------------------------------------- #
 def next_interval():
@@ -1062,11 +1108,15 @@ def next_interval():
     gb = STATE.get("last_gb")
     if gb is None:
         return 300
+    if STATE.get("status") == "nachgebucht_unbestaetigt":
+        return INTERVALL_MIN  # Nachbuchung schnell gegenprüfen, sonst ggf. erneut klicken
+    standard = 60
     for limit, rng in ((10, (3600, 5400)), (5, (900, 1800)), (3, (600, 900)),
-                       (2, (300, 450)), (SCHWELLE + 0.2, (150, 240)), (SCHWELLE, (60, 90))):
+                       (2, (180, 300)), (SCHWELLE + 0.2, (90, 120)), (SCHWELLE, (60, 90))):
         if gb >= limit:
-            return random.randint(*rng)
-    return 60
+            standard = random.randint(*rng)
+            break
+    return interval_nach_rate(standard)
 
 
 # --------------------------------------------------------------------------- #
@@ -1133,6 +1183,7 @@ def main():
         elif wartung_vorher and status != "fehler":
             STATE.pop("wartung_seit", None)
             STATE["wartung_ende"] = wartung_vorher
+        update_rate()
         save_state()
 
         if STATE.get("paused"):
@@ -1143,6 +1194,7 @@ def main():
             WAKE.wait()  # Ergebnis stehen lassen, bis Start/Prüfen/Stopp kommt
             continue
 
+        STATE["status"] = status
         interval = next_interval()
         next_ts = datetime.fromtimestamp(time.time() + interval, timezone.utc).isoformat(timespec="seconds")
         HA.publish_state(status=status, meldung=meldung, next_check=next_ts)

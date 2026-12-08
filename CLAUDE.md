@@ -112,6 +112,14 @@ switch.aldi_talk_automatisch_nachbuchen. Broker credentials come from Supervisor
   ("Server-Störung beim ALDI-Portal (…)") → 15–20 min interval, Telegram only at start/end.
   Reading dumps remotely: File editor is restricted to /homeassistant; copy via the SSH web terminal to a temp
   folder under /homeassistant, read with the configurator API (`api/file?filename=`), then delete it.
+- 1.5.1 (2026-12-08): user often hit 0 GB. Log 12:26→12:32: 2.00 → 0.21 GB in 5.3 min (~45 Mbit/s, full
+  speed of tariff S) while the smart interval at 2 GB was 311 s; 12:33 0.00 GB. Fix: consumption-rate based
+  interval. check_once() stores `messung` [ts, gb] (before a click) and `messung_nach` (after top-up) →
+  `update_rate()` in the main loop computes GB/s vs. `rate_basis`; rate = max(new, 0.6*old), halves on checks
+  without consumption. `interval_nach_rate()`: min(smart interval, max(45 s, 0.5 * time until RESERVE_GB 0.25)).
+  `nachgebucht_unbestaetigt` → re-check after 45 s. Smart table tightened: 2–3 GB 180–300 s, 1.2–2 GB 90–120 s.
+  Simulation with the 08.12. rate: after the first measurement top-ups happen at 0.64–0.97 GB, never 0.
+  Note: values like 0.977 come from "1000 MB"/1024 — kept on purpose (it makes 1000 MB count as < 1 GB).
 
 ## Open points / next steps
 - First real top-up **confirmed 2026-10-20**: 0.00 GB → click → 1.00 GB, status `nachgebucht`,
