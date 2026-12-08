@@ -1,12 +1,12 @@
 name: AT-Extender
-version: "1.4.1"
+version: "1.5.0"
 slug: at_extender
 description: ALDI TALK Datenvolumen überwachen und bei Bedarf automatisch nachbuchen
 url: https://github.com/G-Chalupa/AT-Extender
 arch:
   - amd64
   - aarch64
-init: false
+init: true
 startup: application
 boot: auto
 services:

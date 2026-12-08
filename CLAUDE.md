@@ -90,6 +90,28 @@ switch.aldi_talk_automatisch_nachbuchen. Broker credentials come from Supervisor
   assets from maintenance.o9.de, h1 "Wir führen gerade Wartungsarbeiten durch.", HTTP 200.
 - 1.4.1: `wartung_text()` only decides on HTTP 503, maintenance.o9.de in URL/HTML, or WARTUNG_RE in
   title/h1-h3 — not the whole body, so a maintenance notice on the normal dashboard can't block top-ups.
+- 1.5.0 (2026-12-08): incident 08.12. — from 04:45 every minute "Login-Formular nicht gefunden" (smart interval
+  ~1 GB → login every minute), 04:59 "BrowserContext.new_page: Target crashed", then the main loop hung forever
+  (no check at 05:00, Telegram "Jetzt prüfen" only answered "Prüfung läuft").
+  Fixes: `run_check()` runs `check_once()` in a **spawn** child process (`_check_worker`, own process group via
+  `os.setsid()`), timeout `CHECK_TIMEOUT` = 240 s → `killpg(SIGKILL)` kills child + all Chromium processes, loop
+  continues (status fehler, art "timeout"). Child gets a STATE snapshot and returns only changes to `WORKER_KEYS`
+  (last_gb, last_check, last_topup, frueh_klick_ts, knopf_dump); the child never writes state.json (`IST_KIND`).
+  `init: true` in config.yaml (tini as PID 1 reaps killed Chromium zombies). Playwright default timeouts 30/45 s.
+  Login: `LoginFehler`/`Sperre` exceptions; login errors are not retried 3x per run; `STATE["login_fehler"]`
+  counts runs in a row, from 3 (`LOGIN_BACKOFF_AB`) the interval is 15–30 min (`LOGIN_BACKOFF`), reset after a
+  successful check; manual check still works immediately. `finde_login_felder()`: #input-5/#input-6, else
+  visible input[type=password] + tel/username/name-match field or the visible text field before it.
+  When the form is missing: `pruefe_wartung(page, ganze_seite=True)` (maintenance text anywhere in body) and
+  `sperre_text()` (captcha/recaptcha/turnstile/"zu viele Versuche"/Access denied/HTTP 403/429) → `Sperre`
+  → backoff immediately. Tested locally: timeout/crash/login results, process cleanup, field finder on dummy pages.
+  **Cause confirmed:** all 10 dumps 04:49–04:58 (`*-login-formular.html`, 121 bytes) were nginx
+  "502 Bad Gateway" from the ALDI login server — a server outage, not captcha/layout change. 1.4.1 only
+  checked HTTP 503. Now `wartung_text()` treats HTTP 500/502/503/504 (`STOERUNG_STATUS`) or an error-page title
+  (`STOERUNG_RE`: 502/Bad Gateway/Gateway Time-out/Service Unavailable/Internal Server Error) as `Wartung`
+  ("Server-Störung beim ALDI-Portal (…)") → 15–20 min interval, Telegram only at start/end.
+  Reading dumps remotely: File editor is restricted to /homeassistant; copy via the SSH web terminal to a temp
+  folder under /homeassistant, read with the configurator API (`api/file?filename=`), then delete it.
 
 ## Open points / next steps
 - First real top-up **confirmed 2026-10-20**: 0.00 GB → click → 1.00 GB, status `nachgebucht`,

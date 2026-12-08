@@ -8,9 +8,12 @@ Kein Auto-Update: Das Upstream-Skript ist derzeit leer.
 """
 import json
 import logging
+import multiprocessing
 import os
+import queue
 import random
 import re
+import signal
 import threading
 import time
 from datetime import datetime, timezone
@@ -49,6 +52,10 @@ SCHWELLE = float(OPT.get("schwelle_gb", 1.0))
 # Zwischen SCHWELLE und VERSUCH_GB wird nur nachgebucht, wenn der +1-GB-Knopf aktiv aussieht.
 VERSUCH_GB = max(SCHWELLE, float(OPT.get("nachbuchen_versuch_gb", 2.0)))
 FRUEH_PAUSE = 15 * 60  # nach einem Früh-Versuch ohne Wirkung so lange nicht erneut klicken
+CHECK_TIMEOUT = 240    # eine Prüfung (eigener Prozess) darf höchstens so lange dauern
+LOGIN_BACKOFF_AB = 3   # ab so vielen Login-Fehlern in Folge ...
+LOGIN_BACKOFF = (900, 1800)  # ... nur noch alle 15-30 min einloggen
+IST_KIND = multiprocessing.parent_process() is not None  # Prüf-Prozess (spawn) statt Hauptprozess
 SUFFIX = RUFNUMMER[-4:] if len(RUFNUMMER) >= 4 else RUFNUMMER  # für Namen, nie die volle Nummer
 
 # --------------------------------------------------------------------------- #
@@ -79,7 +86,8 @@ STATE.setdefault("paused", False)
 if STATE.get("auto_option_seen") != OPT.get("automatisch_nachbuchen", True):
     STATE["auto_topup"] = bool(OPT.get("automatisch_nachbuchen", True))
     STATE["auto_option_seen"] = STATE["auto_topup"]
-save_state()
+if not IST_KIND:
+    save_state()  # der Prüf-Prozess schreibt state.json nie selbst
 
 WAKE = threading.Event()    # weckt die Hauptschleife (Prüfen, Start, Stopp)
 MANUAL = threading.Event()  # Prüfung auch dann ausführen, wenn die Überwachung pausiert ist
@@ -515,15 +523,61 @@ WARTUNG_RE = re.compile(
     r"zurzeit nicht (verf[üu]gbar|erreichbar)|maintenance|bald wieder f[üu]r dich da", re.I)
 
 
+# Server-Störung (z. B. 08.12.2026 04:45-05:00: Login-Server lieferte nur „502 Bad Gateway“).
+# Wird wie Wartung behandelt: kein Login im Minutentakt, Telegram nur bei Beginn/Ende.
+STOERUNG_STATUS = (500, 502, 503, 504)
+STOERUNG_RE = re.compile(r"\b50[0234]\b|bad gateway|gateway time-?out|service (temporarily )?unavailable|"
+                         r"internal server error", re.I)
+
+
 class Wartung(Exception):
-    """Das Portal meldet Wartungsarbeiten."""
+    """Das Portal meldet Wartungsarbeiten oder ist gestört (HTTP 5xx)."""
 
 
-def wartung_text(page):
+class LoginFehler(Exception):
+    """Login hat nicht geklappt (Formular fehlt, Knopf fehlt, Übersicht nicht sichtbar)."""
+
+
+class Sperre(LoginFehler):
+    """Captcha, Bot-Schutz oder Sperre wegen zu vieler Anmeldeversuche."""
+
+
+SPERRE_RE = re.compile(
+    r"captcha|recaptcha|hcaptcha|turnstile|challenge-platform|cf-chl|"
+    r"access denied|zugriff verweigert|request blocked|too many requests|"
+    r"zu viele (anmelde)?versuche|zu viele anfragen|vor[üu]bergehend gesperrt|"
+    r"konto (wurde )?gesperrt|bist du ein mensch|ich bin kein roboter|verify you are human", re.I)
+
+
+def sperre_text(page):
+    """Erkennt Captcha/Bot-Sperre (HTTP 403/429 oder typische Texte). Nur aufrufen, wenn das
+    Login-Formular fehlt oder der Login scheitert - normale Seiten binden evtl. Captcha-Skripte ein."""
+    status = getattr(page, "_at_status", None)
+    try:
+        text = page.inner_text("body", timeout=5000) or ""
+    except Exception:
+        text = ""
+    try:
+        html = page.content()
+    except Exception:
+        html = ""
+    for line in (l.strip() for l in text.splitlines()):
+        if line and SPERRE_RE.search(line):
+            return line[:300]
+    m = SPERRE_RE.search(html)
+    if m:
+        return f"Seite enthält „{m.group(0)}“ (Captcha/Bot-Schutz?)."
+    if status in (403, 429):
+        return f"Portal antwortet mit HTTP {status} (gesperrt/zu viele Anfragen)."
+    return None
+
+
+def wartung_text(page, ganze_seite=False):
     """Gibt den Wartungshinweis des Portals zurück (oder None).
-    Entscheidet nur anhand von HTTP 503, der Wartungsseite (maintenance.o9.de) oder
+    Entscheidet anhand von HTTP 5xx bzw. Fehlerseiten-Titel („502 Bad Gateway“), der Wartungsseite (maintenance.o9.de) oder
     Titel/Überschriften - ein Hinweis im normalen Seitentext (z. B. „Wartung am
-    Donnerstag“) darf das Nachbuchen nicht blockieren."""
+    Donnerstag“) darf das Nachbuchen nicht blockieren. ganze_seite=True prüft zusätzlich den
+    ganzen Text - nur sinnvoll, wenn die erwartete Seite (Login-Formular) gar nicht da ist."""
     status = getattr(page, "_at_status", None)
     try:
         html = page.content()
@@ -534,12 +588,20 @@ def wartung_text(page):
     except Exception:
         kopf = ""
     seite = "maintenance." in (page.url or "") or "maintenance.o9.de" in html
-    if not (status == 503 or seite or WARTUNG_RE.search(kopf)):
-        return None
     try:
         text = page.inner_text("body", timeout=5000) or ""
     except Exception:
         text = ""
+    try:
+        titel = page.title() or ""
+    except Exception:
+        titel = ""
+    if status in STOERUNG_STATUS or (titel and STOERUNG_RE.search(titel)):
+        grund = re.sub(r"\s+", " ", titel).strip() or f"HTTP {status}"
+        return f"Server-Störung beim ALDI-Portal ({grund})."
+    if not (seite or WARTUNG_RE.search(kopf)
+            or (ganze_seite and WARTUNG_RE.search(text))):
+        return None
     # Den Satz mit dem Treffer als Meldung nehmen (gekürzt)
     for line in (l.strip() for l in text.splitlines()):
         if line and WARTUNG_RE.search(line):
@@ -547,8 +609,8 @@ def wartung_text(page):
     return f"Portal antwortet mit HTTP {status} (Wartung)."
 
 
-def pruefe_wartung(page):
-    hinweis = wartung_text(page)
+def pruefe_wartung(page, ganze_seite=False):
+    hinweis = wartung_text(page, ganze_seite)
     if hinweis:
         if not STATE.get("wartung_seit"):
             save_debug(page, "wartung")  # einmal pro Wartung festhalten
@@ -564,7 +626,7 @@ def login_erfolgreich(page):
         return False
 
 
-def click_login_button(page):
+def click_login_button(page, pw_feld):
     """Probiert mehrere Wege, den Anmelden-Knopf zu drücken. Gibt den genutzten Weg zurück."""
     name = re.compile(r"^\s*(anmelden|einloggen|login)\s*$", re.I)
     candidates = [
@@ -587,7 +649,7 @@ def click_login_button(page):
             log.debug(f"Login-Knopf über {label}: {e}")
     # Letzter Ausweg: Enter im Passwortfeld
     try:
-        page.press("#input-6", "Enter")
+        pw_feld.press("Enter")
         return "Enter im Passwortfeld"
     except Exception as e:
         log.debug(f"Enter im Passwortfeld: {e}")
@@ -612,22 +674,74 @@ def save_debug(page, tag):
         log.debug(f"Debug-Speichern fehlgeschlagen: {e}")
 
 
+def erstes_sichtbares(loc):
+    try:
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            if el.is_visible():
+                return el
+    except Exception:
+        pass
+    return None
+
+
+def finde_login_felder(page):
+    """Sucht Rufnummer- und Passwortfeld. Bevorzugt die bekannten IDs (#input-5/#input-6),
+    sonst input[type=password] und das sichtbare Textfeld direkt davor. Gibt (nummer, passwort)
+    zurück oder (None, None)."""
+    try:
+        page.wait_for_selector('#input-5, input[type="password"]', state="visible", timeout=20000)
+    except Exception:
+        return None, None
+    nummer = erstes_sichtbares(page.locator("#input-5"))
+    pw = erstes_sichtbares(page.locator("#input-6")) or erstes_sichtbares(page.locator('input[type="password"]'))
+    if pw is None:
+        return None, None
+    if nummer is None:
+        nummer = erstes_sichtbares(page.locator(
+            'input[type="tel"], input[autocomplete="username"], input[name*="user" i], '
+            'input[name*="msisdn" i], input[name*="rufnummer" i], input[name*="login" i]'))
+    if nummer is None:
+        # Das sichtbare Text-Feld unmittelbar vor dem Passwortfeld
+        felder = page.locator("input")
+        vorher = None
+        for i in range(felder.count()):
+            el = felder.nth(i)
+            try:
+                typ = (el.get_attribute("type") or "text").lower()
+                if typ == "password":
+                    if el.is_visible():
+                        break
+                    continue
+                if typ in ("text", "tel", "email", "number") and el.is_visible():
+                    vorher = el
+            except Exception:
+                continue
+        nummer = vorher
+    if nummer is None:
+        return None, None
+    return nummer, pw
+
+
 def do_login(page, context):
     log.info("Login wird durchgeführt...")
     goto(page, LOGIN_URL, sleep_after=2)
     pruefe_wartung(page)
-    try:
-        page.wait_for_selector("#input-5", timeout=15000)
-    except Exception:
+    nummer, pw = finde_login_felder(page)
+    if nummer is None:
         save_debug(page, "login-formular")
-        raise Exception("Login-Formular nicht gefunden.")
-    page.fill("#input-5", RUFNUMMER)
-    page.fill("#input-6", PASSWORT)
+        pruefe_wartung(page, ganze_seite=True)  # Formular fehlt: auch Hinweis im Seitentext zählt
+        sperre = sperre_text(page)
+        if sperre:
+            raise Sperre(f"Login gesperrt/Captcha: {sperre}")
+        raise LoginFehler("Login-Formular nicht gefunden.")
+    nummer.fill(RUFNUMMER)
+    pw.fill(PASSWORT)
     time.sleep(1)
-    way = click_login_button(page)
+    way = click_login_button(page, pw)
     if not way:
         save_debug(page, "login-knopf")
-        raise Exception("Login-Button nicht gefunden.")
+        raise LoginFehler("Login-Button nicht gefunden.")
     log.info(f"Login abgeschickt ({way}).")
     try:
         page.wait_for_url(lambda u: "login" not in u, timeout=20000)
@@ -638,7 +752,11 @@ def do_login(page, context):
         goto(page, DASHBOARD_URL, sleep_after=3)
     if not login_erfolgreich(page):
         save_debug(page, "nach-login")
-        raise Exception("Login fehlgeschlagen - Übersicht nicht sichtbar. Zugangsdaten prüfen.")
+        pruefe_wartung(page)
+        sperre = sperre_text(page)
+        if sperre:
+            raise Sperre(f"Login gesperrt/Captcha: {sperre}")
+        raise LoginFehler("Login fehlgeschlagen - Übersicht nicht sichtbar. Zugangsdaten prüfen.")
     context.storage_state(path=COOKIE_FILE)
     log.info("Login erfolgreich.")
 
@@ -726,13 +844,15 @@ def get_datenvolumen(page):
 def check_once():
     """Ein kompletter Durchlauf. Gibt (status, meldung) zurück."""
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=LAUNCH_ARGS)
+        browser = p.chromium.launch(headless=True, args=LAUNCH_ARGS, timeout=60000)
         try:
             if os.path.exists(COOKIE_FILE):
                 context = browser.new_context(user_agent=USER_AGENT, storage_state=COOKIE_FILE)
             else:
                 context = browser.new_context(user_agent=USER_AGENT)
             page = context.new_page()
+            page.set_default_timeout(30000)
+            page.set_default_navigation_timeout(45000)
 
             goto(page, DASHBOARD_URL, sleep_after=3)
             pruefe_wartung(page)
@@ -840,11 +960,99 @@ def check_once():
 
 
 # --------------------------------------------------------------------------- #
+# Prüfung in eigenem Prozess (mit Timeout)
+# --------------------------------------------------------------------------- #
+# Diese Zustands-Felder ändert check_once(); nur sie werden aus dem Prüf-Prozess übernommen.
+WORKER_KEYS = ("last_gb", "last_check", "last_topup", "frueh_klick_ts", "knopf_dump")
+
+
+def _check_worker(state_snapshot, q):
+    """Läuft im Kind-Prozess (spawn). Eigene Prozessgruppe, damit der Hauptprozess bei einem
+    Hänger auch alle Chromium-Prozesse mit einem Signal beenden kann."""
+    try:
+        os.setsid()
+    except Exception:
+        pass
+    STATE.clear()
+    STATE.update(state_snapshot)
+    vorher = {k: STATE.get(k, "__fehlt__") for k in WORKER_KEYS}
+    try:
+        status, meldung = check_once()
+        art = "ok"
+    except Wartung as e:
+        art, status, meldung = "wartung", "wartung", str(e)
+    except Sperre as e:
+        art, status, meldung = "sperre", "fehler", str(e)
+    except LoginFehler as e:
+        art, status, meldung = "login", "fehler", str(e)
+    except Exception as e:
+        art, status, meldung = "fehler", "fehler", str(e) or e.__class__.__name__
+    aenderungen = {k: STATE.get(k, "__fehlt__") for k in WORKER_KEYS
+                   if STATE.get(k, "__fehlt__") != vorher[k]}
+    q.put((art, status, meldung, aenderungen))
+
+
+def _kill_gruppe(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def run_check():
+    """Führt check_once() in einem eigenen Prozess aus und bricht nach CHECK_TIMEOUT ab.
+    Gibt (art, status, meldung) zurück; art: ok|wartung|login|sperre|fehler|timeout."""
+    ctx = multiprocessing.get_context("spawn")
+    q = ctx.Queue()
+    proc = ctx.Process(target=_check_worker, args=(dict(STATE), q), name="pruefung", daemon=True)
+    proc.start()
+    ergebnis = None
+    frist = time.time() + CHECK_TIMEOUT
+    while time.time() < frist:
+        try:
+            ergebnis = q.get(timeout=2)
+            break
+        except queue.Empty:
+            if not proc.is_alive():
+                try:
+                    ergebnis = q.get(timeout=1)
+                except queue.Empty:
+                    pass
+                break
+    if ergebnis is not None:
+        proc.join(timeout=10)  # Ergebnis da: dem Prozess kurz Zeit zum Aufräumen geben
+    if proc.is_alive():
+        log.error(f"Prüf-Prozess hängt - wird beendet (Timeout {CHECK_TIMEOUT} s oder Browser hängt).")
+    _kill_gruppe(proc.pid)  # beendet auch übrig gebliebene Chromium-Prozesse
+    if proc.is_alive():
+        proc.kill()
+    proc.join(timeout=5)
+    try:
+        q.close()
+    except Exception:
+        pass
+
+    if ergebnis is None:
+        if time.time() >= frist:
+            return "timeout", "fehler", f"Prüfung nach {CHECK_TIMEOUT // 60} min abgebrochen (Browser hängt)."
+        return "fehler", "fehler", f"Prüf-Prozess unerwartet beendet (Exit-Code {proc.exitcode})."
+    art, status, meldung, aenderungen = ergebnis
+    for k, v in aenderungen.items():
+        if v == "__fehlt__":
+            STATE.pop(k, None)
+        else:
+            STATE[k] = v
+    return art, status, meldung
+
+
+# --------------------------------------------------------------------------- #
 # Intervall
 # --------------------------------------------------------------------------- #
 def next_interval():
     if STATE.get("wartung_seit"):
         return random.randint(900, 1200)  # während Wartung alle 15-20 min
+    if STATE.get("login_fehler", 0) >= LOGIN_BACKOFF_AB:
+        return random.randint(*LOGIN_BACKOFF)  # nicht jede Minute neu einloggen (Bot-Sperre)
     mode = OPT.get("intervall_modus", "smart")
     if mode == "fest":
         return int(OPT.get("intervall_fest", 300))
@@ -889,19 +1097,32 @@ def main():
         manuell = MANUAL.is_set()
         MANUAL.clear()
 
-        status, meldung = "fehler", ""
+        status, meldung, art = "fehler", "", "fehler"
         for attempt in range(1, 4):
-            try:
-                status, meldung = check_once()
+            art, status, meldung = run_check()
+            if art == "ok":
                 break
-            except Wartung as e:
-                status, meldung = "wartung", str(e)
-                log.warning(f"ALDI-Portal in Wartung: {e}")
+            if art == "wartung":
+                log.warning(f"ALDI-Portal in Wartung: {meldung}")
                 break
-            except Exception as e:
-                meldung = str(e)
-                log.error(f"Versuch {attempt}/3 fehlgeschlagen: {e}")
-                time.sleep(5)
+            log.error(f"Versuch {attempt}/3 fehlgeschlagen: {meldung}")
+            if art in ("login", "sperre", "timeout"):
+                break  # nicht sofort erneut einloggen bzw. weitere 4 min hängen
+            time.sleep(5)
+
+        # Login-Fehler in Folge zählen -> Backoff statt Login im Minutentakt
+        if art in ("login", "sperre"):
+            n = STATE.get("login_fehler", 0) + 1
+            if art == "sperre":
+                n = max(n, LOGIN_BACKOFF_AB)  # Captcha/Sperre: sofort Pause
+            STATE["login_fehler"] = n
+            if n >= LOGIN_BACKOFF_AB:
+                meldung += (f" ({n} Login-Fehler in Folge - nächster Login-Versuch erst in "
+                            f"{LOGIN_BACKOFF[0] // 60}-{LOGIN_BACKOFF[1] // 60} min.)")
+                log.warning(f"{n} Login-Fehler in Folge, Backoff aktiv.")
+        elif art == "ok" and STATE.get("login_fehler"):
+            log.info("Login wieder erfolgreich, Backoff aufgehoben.")
+            STATE.pop("login_fehler", None)
 
         # Wartungsbeginn/-ende merken, damit Telegram nur beim Wechsel meldet
         wartung_vorher = STATE.get("wartung_seit")
